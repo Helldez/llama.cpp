@@ -1051,6 +1051,25 @@ static void * ggml_backend_cuda_buffer_get_base(ggml_backend_buffer_t buffer) {
     return ctx->dev_ptr;
 }
 
+// exported as "ggml_backend_buffer_get_host_base" (see ggml_backend_cuda_reg_get_proc_address): managed memory of an
+// integrated device is host memory the host may store to, also while kernels run elsewhere; NULL for any other buffer
+static void * ggml_backend_cuda_buffer_get_host_base(ggml_backend_buffer_t buffer) {
+    if (buffer == nullptr || buffer->iface.get_base != ggml_backend_cuda_buffer_get_base) {
+        return nullptr;
+    }
+    ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
+    if (ctx->dev_ptr == nullptr || !ggml_cuda_unified_memory_enabled()) {
+        return nullptr;
+    }
+    // the device properties, not cudaDeviceGetAttribute: HIP names these fields alike but not the attributes
+    cudaDeviceProp prop;
+    if (cudaGetDeviceProperties(&prop, ctx->device) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return nullptr;
+    }
+    return prop.integrated && prop.concurrentManagedAccess ? ctx->dev_ptr : nullptr;
+}
+
 static enum ggml_status ggml_backend_cuda_buffer_init_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
 
@@ -4878,6 +4897,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *)ggml_backend_cuda_get_features;
+    }
+    if (strcmp(name, "ggml_backend_buffer_get_host_base") == 0) {
+        return (void *)ggml_backend_cuda_buffer_get_host_base;
     }
     return nullptr;
 }

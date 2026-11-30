@@ -75,6 +75,8 @@ struct llama_context {
     uint32_t n_threads_batch() const;
 
     llama_memory_t get_memory() const;
+    bool set_moe_cache_fill(llama_moe_cache_fill_fn fn, void * user_data);
+    size_t moe_cache_warm(const uint32_t * keys, size_t n);
 
     // return true if the memory was updated
     bool memory_update(bool optimize);
@@ -422,6 +424,8 @@ private:
     struct copy_experts_info {
         const ggml_tensor *  ids = nullptr;
         std::vector<int32_t> ids_data;
+        std::vector<int32_t> fill;     // experts to fill in place (see llama_moe_cache::fill_experts)
+        std::vector<size_t>  fill_pad; // offsets of the padding copied after a filled range
         std::vector<bool>    used;
 
         void reset() {
@@ -429,6 +433,11 @@ private:
             ids_data.clear();
             used.clear();
         }
+
+        // over the context's life, logged when it is freed: what the copies of large batches cost
+        size_t n_weights = 0, n_ids_reads = 0, n_uploads = 0, n_cache_copies = 0;
+        size_t upload_bytes = 0;
+        double t_ids = 0.0, t_host = 0.0; // ms: reading the ids (with the device sync), the whole callback
     };
 
     copy_experts_info copy_experts;
