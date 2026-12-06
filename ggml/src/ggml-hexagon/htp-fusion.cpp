@@ -1357,7 +1357,8 @@ static void htp_apply_concat_ssm_conv(
     }
 }
 
-static void htp_fuse_concat_ssm_conv(const struct ggml_hexagon_session * sess, std::vector<struct htp_opnode> & nodes) {
+static void htp_fuse_concat_ssm_conv(const struct ggml_hexagon_session * sess, const htp_ptr_map & outside_uses,
+                                     std::vector<struct htp_opnode> & nodes) {
     for (size_t c = 0; c < nodes.size(); ++c) {
         if (nodes[c].opcode != HTP_OP_SSM_CONV || nodes[c].inputs.size() != 2 ||
             nodes[c].fused.size() >= HTP_OP_MAX_FUSED) {
@@ -1410,7 +1411,7 @@ static void htp_fuse_concat_ssm_conv(const struct ggml_hexagon_session * sess, s
                 }
             }
         }
-        if (n_other > 1) {
+        if (n_other > 1 || outside_uses.get(conv_x, 0) > 0) {
             continue;
         }
 
@@ -2282,18 +2283,47 @@ static void htp_fuse_ssm_conv_l2_norm(
     }
 }
 
+// The outputs of `graph`'s nodes that a node outside `graph` reads, with how many such reads.
+// A graph handed to the backend can be a view of a larger one: ggml_backend_sched computes a split in
+// parts wherever an eval callback asks to see a node, and every part is a view. The view shares the
+// whole graph's use counts, so a node used more often there than by the view's own nodes has a reader
+// in a later part, which needs its output written even if no node here reads it. A graph computed
+// whole has none.
+static std::vector<std::pair<const ggml_tensor *, int>> htp_reads_outside_graph(const struct ggml_cgraph * graph,
+                                                                               const htp_ptr_map & graph_uses) {
+    std::vector<std::pair<const ggml_tensor *, int>> reads;
+    if (!graph->use_counts) {
+        return reads;
+    }
+    for (int i = 0; i < graph->n_nodes; ++i) {
+        const int extra = ggml_node_get_use_count(graph, i) - graph_uses.get(graph->nodes[i], 0);
+        if (extra > 0) {
+            reads.emplace_back(graph->nodes[i], extra);
+        }
+    }
+    return reads;
+}
+
 void htp_fusion_optimize_nodes(const struct ggml_hexagon_session * sess, const struct ggml_cgraph * graph, std::vector<struct htp_opnode> & nodes) {
     htp_ptr_map graph_uses;
-    if (htp_fusion_enabled(HTP_FUSE_RMS_NORM_MUL_MM) || htp_fusion_enabled(HTP_FUSE_SSM_CONV_L2_NORM)) {
-        graph_uses.init(std::max<size_t>((size_t) graph->n_nodes * 2, 64));
-        for (int i = 0; i < graph->n_nodes; ++i) {
-            const ggml_tensor * n = graph->nodes[i];
-            for (int j = 0; j < GGML_MAX_SRC; ++j) {
-                if (n->src[j]) {
-                    graph_uses.add(n->src[j], 1);
-                }
+    graph_uses.init(std::max<size_t>((size_t) graph->n_nodes * 2, 64));
+    for (int i = 0; i < graph->n_nodes; ++i) {
+        const ggml_tensor * n = graph->nodes[i];
+        for (int j = 0; j < GGML_MAX_SRC; ++j) {
+            if (n->src[j]) {
+                graph_uses.add(n->src[j], 1);
             }
         }
+    }
+
+    // A read outside the graph counts as a use: every pass below that drops a fused-away output on its
+    // use count then keeps the outputs a later part of the graph reads.
+    const auto outside = htp_reads_outside_graph(graph, graph_uses);
+    htp_ptr_map outside_uses;
+    outside_uses.init(std::max<size_t>(outside.size() * 2, 64));
+    for (const auto & [t, n] : outside) {
+        graph_uses.add(t, n);
+        outside_uses.add(t, n);
     }
 
     htp_root_use_map root_uses;
@@ -2302,6 +2332,9 @@ void htp_fusion_optimize_nodes(const struct ggml_hexagon_session * sess, const s
         htp_fusion_enabled(HTP_FUSE_RMS_NORM_MUL_MM) ||
         htp_fusion_enabled(HTP_FUSE_GDN_STATE)) {
         root_uses.build(nodes);
+        for (const auto & [t, n] : outside) {
+            root_uses.counts.add(htp_tensor_root(t), n);
+        }
     }
 
     if (htp_fusion_enabled(HTP_FUSE_MUL_MAT_NX_GLU)) {
@@ -2317,7 +2350,7 @@ void htp_fusion_optimize_nodes(const struct ggml_hexagon_session * sess, const s
         htp_fuse_gdn_state(sess, nodes, root_uses);
     }
     if (htp_fusion_enabled(HTP_FUSE_CONCAT_SSM_CONV)) {
-        htp_fuse_concat_ssm_conv(sess, nodes);
+        htp_fuse_concat_ssm_conv(sess, outside_uses, nodes);
     }
     if (htp_fusion_enabled(HTP_FUSE_SSM_CONV_L2_NORM)) {
         htp_fuse_ssm_conv_l2_norm(sess, graph, graph_uses, nodes);
