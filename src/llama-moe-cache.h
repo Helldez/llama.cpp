@@ -115,8 +115,11 @@ public:
     // backend exports "ggml_backend_buffer_get_host_base"), nullptr if it has none
     void * host_ptr(const ggml_tensor * t) const;
 
-    // fill the misses in place with fn instead of uploading them, false if a cache buffer has no host address
-    bool set_fill(llama_moe_cache_fill_fn fn, void * user_data);
+    // fill the misses with fn instead of uploading them from w->data: in place where the host addresses the cache
+    // memory, else into host staging that is uploaded (staged), its start aligned to dst_align; false if there is no cache
+    bool set_fill(llama_moe_cache_fill_fn fn, void * user_data, size_t dst_align);
+    // a fill function is set and at least one cache device is filled through staging, not in place
+    bool fills_staged() const;
 
     // fill free slots with these experts ((layer << 16) | expert), in the order given; returns the experts filled
     size_t warm(const uint32_t * keys, size_t n);
