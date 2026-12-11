@@ -75,7 +75,8 @@ struct llama_context {
     uint32_t n_threads_batch() const;
 
     llama_memory_t get_memory() const;
-    bool set_moe_cache_fill(llama_moe_cache_fill_fn fn, void * user_data);
+    bool set_moe_cache_fill(llama_moe_cache_fill_fn fn, void * user_data, size_t dst_align);
+    bool moe_cache_fill_staged() const;
     size_t moe_cache_warm(const uint32_t * keys, size_t n);
 
     // return true if the memory was updated

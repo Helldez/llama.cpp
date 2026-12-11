@@ -1062,8 +1062,12 @@ uint32_t llama_context::n_threads_batch() const {
     return cparams.n_threads_batch;
 }
 
-bool llama_context::set_moe_cache_fill(llama_moe_cache_fill_fn fn, void * user_data) {
-    return moe_cache != nullptr && moe_cache->set_fill(fn, user_data);
+bool llama_context::set_moe_cache_fill(llama_moe_cache_fill_fn fn, void * user_data, size_t dst_align) {
+    return moe_cache != nullptr && moe_cache->set_fill(fn, user_data, dst_align);
+}
+
+bool llama_context::moe_cache_fill_staged() const {
+    return moe_cache != nullptr && moe_cache->fills_staged();
 }
 
 size_t llama_context::moe_cache_warm(const uint32_t * keys, size_t n) {
@@ -4908,8 +4912,12 @@ void llama_set_nextn_layer_offset(llama_context * ctx, int32_t offset) {
     ctx->set_nextn_layer_offset(offset);
 }
 
-bool llama_set_moe_cache_fill(llama_context * ctx, llama_moe_cache_fill_fn fn, void * user_data) {
-    return ctx->set_moe_cache_fill(fn, user_data);
+bool llama_set_moe_cache_fill(llama_context * ctx, llama_moe_cache_fill_fn fn, void * user_data, size_t dst_align) {
+    return ctx->set_moe_cache_fill(fn, user_data, dst_align);
+}
+
+bool llama_moe_cache_fill_staged(const llama_context * ctx) {
+    return ctx->moe_cache_fill_staged();
 }
 
 size_t llama_moe_cache_warm(llama_context * ctx, const uint32_t * keys, size_t n) {

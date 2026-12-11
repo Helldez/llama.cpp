@@ -491,6 +491,11 @@ struct llama_moe_cache::impl {
         // never decided from the device's name); nullptr where the backend exports none, and then misses are uploaded
         void * (*host_base_fn)(ggml_backend_buffer_t) = nullptr;
 
+        // staged fills (a fill function set, the banks not written in place): the fill function writes the misses
+        // here, in host memory, and they are uploaded from here as they would be from w->data. Only written once
+        // this device's backend is synchronized, so no upload queued from it is still reading it
+        ggml_backend_buffer_ptr staging;
+
         // lend: where the banks are bound while no compute buffer holds them, and if one does now
         ggml_backend_buffer_ptr parking;
         ggml_backend_buffer_ptr alias; // the compute buffer seen as weights, so the kernels read the banks as such
@@ -546,6 +551,13 @@ struct llama_moe_cache::impl {
     };
 
     static constexpr int64_t max_batch = 32;
+
+    // staged fills: a device's staging holds the misses one token can make in a layer (n_expert_used experts, every
+    // tensor of each); a batch that misses more is staged in parts of that many, the backend synchronized between
+    // parts, rather than holding a whole layer's experts in host memory beside the cache. Its start is aligned to
+    // what the fill function reads into without a copy of its own (set_fill's dst_align, the reader's fact)
+    size_t staging_align = 1;
+    std::vector<llama_moe_cache_fill> stage_jobs; // the fills of a staged part (fill_jobs may hold warm()'s in-place ones)
 
     int32_t n_expert_used;
 
@@ -663,18 +675,116 @@ struct llama_moe_cache::impl {
             if (direct(g)) {
                 push_fills(g, l, fs);
             } else {
-                for (size_t ip = 0; ip < l.experts.size(); ++ip) {
-                    const ggml_tensor * w = l.experts[ip];
-                    const size_t expert_size = w->nb[2];
-                    ggml_backend_tensor_set(g.banks[ip], (const uint8_t *) w->data + fs[0].expert*expert_size, fs[0].slot*expert_size, expert_size);
-                    set_scales(g, l, ip, fs);
-                }
+                upload_misses(nullptr, g, l, fs);
             }
             n_warm++;
         }
         fill(fill_jobs.data(), fill_jobs.size(), false);
         fill_jobs.clear();
         return n_warm;
+    }
+
+    // the bytes of the experts fs of layer l into the banks of g, uploaded where the host does not write them in place:
+    // consecutive experts going to consecutive slots in one copy. src(i) is where the bytes of fs[i] are, contiguous
+    // over such a run (the host experts, or the staging they were filled into, in the order of fs). backend nullptr:
+    // the uploads are synchronous; else they are queued on it, and src must outlive them
+    template <typename Src>
+    size_t upload_fills(ggml_backend_t backend, const group & g, const layer & l, size_t ip, const moe_cache_lru::fill * fs, size_t n_fs, Src src) {
+        auto set = [backend](ggml_tensor * t, const void * data, size_t offset, size_t size) {
+            if (backend != nullptr) {
+                ggml_backend_tensor_set_async(backend, t, data, offset, size);
+            } else {
+                ggml_backend_tensor_set(t, data, offset, size);
+            }
+        };
+        ggml_tensor * bank = g.banks[ip];
+        const size_t expert_size = l.experts[ip]->nb[2];
+        size_t bytes = 0;
+        for (size_t i = 0; i < n_fs;) {
+            size_t n = 1;
+            while (i + n < n_fs && fs[i + n].expert == fs[i].expert + (int32_t) n && fs[i + n].slot == fs[i].slot + (int32_t) n) {
+                n++;
+            }
+            set(bank, src(i), fs[i].slot*expert_size, n*expert_size);
+            bytes += n*expert_size;
+            for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
+                if (ggml_tensor * scale_bank = g.scale_banks[ip][k]) {
+                    const int64_t rows = g.scale_rows[ip][k];
+                    const size_t scale_size = rows*sizeof(float);
+                    set(scale_bank, l.scales[ip][k].data() + fs[i].expert*rows, fs[i].slot*scale_size, n*scale_size);
+                    bytes += n*scale_size;
+                }
+            }
+            i += n;
+        }
+        return bytes;
+    }
+
+    // the misses fs of layer l into the banks of g, where the host does not write them in place: with a fill function,
+    // staged (it reads them into the device's staging, which is uploaded), else uploaded from the host experts
+    // (w->data). The device's backend is synchronized before the staging is written (the caller's sync, or here
+    // between parts), so no upload still reads it. backend as in upload_fills
+    size_t upload_misses(ggml_backend_t backend, group & g, const layer & l, const std::vector<moe_cache_lru::fill> & fs) {
+        size_t bytes = 0;
+        if (fill_fn == nullptr) {
+            for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                const uint8_t * data = (const uint8_t *) l.experts[ip]->data;
+                const size_t expert_size = l.experts[ip]->nb[2];
+                bytes += upload_fills(backend, g, l, ip, fs.data(), fs.size(), [&](size_t i) { return data + fs[i].expert*expert_size; });
+            }
+            return bytes;
+        }
+        size_t per_fill = 0; // the staging one miss takes, every tensor of it
+        for (const ggml_tensor * w : l.experts) {
+            per_fill += w->nb[2];
+        }
+        const size_t part = (size_t) std::max<int32_t>(1, n_expert_used);
+        if (backend == nullptr) {
+            // a synchronous caller (warm) holds no sync of its own: a copy's uploads may still read the staging
+            ggml_backend_synchronize(devices[g.id].backend);
+        }
+        uint8_t * stage = staging(g.id, std::min(part, fs.size())*per_fill);
+        for (size_t i0 = 0; i0 < fs.size(); i0 += part) {
+            const size_t n = std::min(part, fs.size() - i0);
+            if (i0 > 0 && backend != nullptr) {
+                ggml_backend_synchronize(backend); // the part before is uploaded from the same staging
+            }
+            // the staging of a part: each tensor's experts in the order of fs, one tensor after the other, so a run
+            // of consecutive experts is contiguous there as it is in w->data
+            stage_jobs.clear();
+            uint8_t * at = stage;
+            for (const ggml_tensor * w : l.experts) {
+                for (size_t i = 0; i < n; ++i) {
+                    stage_jobs.push_back({ w, fs[i0 + i].expert, at });
+                    at += w->nb[2];
+                }
+            }
+            fill(stage_jobs.data(), stage_jobs.size(), false);
+            const uint8_t * src = stage;
+            for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                const size_t expert_size = l.experts[ip]->nb[2];
+                bytes += upload_fills(backend, g, l, ip, fs.data() + i0, n, [&](size_t i) { return src + i*expert_size; });
+                src += n*expert_size;
+            }
+        }
+        return bytes;
+    }
+
+    // the staging of device id, at least `bytes`, aligned to staging_align; grown here, so only while no upload reads it
+    uint8_t * staging(int32_t id, size_t bytes) {
+        device & d = devices[id];
+        const size_t need = bytes + staging_align;
+        if (!d.staging || ggml_backend_buffer_get_size(d.staging.get()) < need) {
+            // the device's own host memory where it has one (pinned: its uploads are faster), else the CPU's
+            ggml_backend_buffer_type_t buft = ggml_backend_dev_host_buffer_type(ggml_backend_get_device(d.backend));
+            d.staging.reset();
+            d.staging.reset(ggml_backend_buft_alloc_buffer(buft ? buft : ggml_backend_cpu_buffer_type(), need));
+            if (!d.staging) {
+                throw std::runtime_error("failed to allocate the MoE cache staging buffer");
+            }
+        }
+        const uintptr_t p = (uintptr_t) ggml_backend_buffer_get_base(d.staging.get());
+        return (uint8_t *) ((p + staging_align - 1) & ~(uintptr_t) (staging_align - 1));
     }
 
     // the scale rows of the slots are written here, by the calling thread: they are small, and the slots they belong to
@@ -1643,27 +1753,9 @@ struct llama_moe_cache::impl {
                 fill(fill_jobs.data(), fill_jobs.size(), false);
             }
         }
-        for (size_t ip = 0; !direct(g) && ip < l.experts.size(); ++ip) {
-            const ggml_tensor * w    = l.experts[ip];
-            ggml_tensor       * bank = g.banks[ip];
-            const size_t expert_size = w->nb[2];
-            for (size_t i = 0; i < fills.size();) {
-                size_t n = 1;
-                while (i + n < fills.size() && fills[i + n].expert == fills[i].expert + (int32_t) n && fills[i + n].slot == fills[i].slot + (int32_t) n) {
-                    n++;
-                }
-                ggml_backend_tensor_set_async(backend, bank, (const uint8_t *) w->data + fills[i].expert*expert_size, fills[i].slot*expert_size, n*expert_size);
-                bytes += n*expert_size;
-                for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
-                    if (ggml_tensor * scale_bank = g.scale_banks[ip][k]) {
-                        const int64_t rows = g.scale_rows[ip][k];
-                        const size_t scale_size = rows*sizeof(float);
-                        ggml_backend_tensor_set_async(backend, scale_bank, l.scales[ip][k].data() + fills[i].expert*rows, fills[i].slot*scale_size, n*scale_size);
-                        bytes += n*scale_size;
-                    }
-                }
-                i += n;
-            }
+        if (!direct(g) && !fills.empty()) {
+            // the backend is synchronized above: no upload queued by the copy before still reads the staging
+            bytes = upload_misses(backend, g, l, fills);
         }
 
         stats & st = ids.size() <= (size_t) 8*n_expert_used ? stats_small : stats_large;
@@ -1783,14 +1875,13 @@ size_t llama_moe_cache::warm(const uint32_t * keys, size_t n) {
     return pimpl->warm(keys, n);
 }
 
-bool llama_moe_cache::set_fill(llama_moe_cache_fill_fn fn, void * user_data) {
+bool llama_moe_cache::set_fill(llama_moe_cache_fill_fn fn, void * user_data, size_t dst_align) {
     bool any = false;
     for (const auto & d : pimpl->devices) {
         // a lending device's banks are in the compute buffer (bind), with no buffer of their own
+        // where the host has no address for the cache memory, the misses are staged: filled into host memory and
+        // uploaded from there (impl::upload_misses)
         if (d.buf != nullptr || d.lent) {
-            if (!d.direct) {
-                return false; // the host has no address for this cache memory: its misses are uploaded
-            }
             any = true;
         }
     }
@@ -1799,7 +1890,20 @@ bool llama_moe_cache::set_fill(llama_moe_cache_fill_fn fn, void * user_data) {
     }
     pimpl->fill_fn = fn;
     pimpl->fill_ud = user_data;
+    pimpl->staging_align = std::max<size_t>(1, dst_align);
     return true;
+}
+
+bool llama_moe_cache::fills_staged() const {
+    if (pimpl->fill_fn == nullptr) {
+        return false;
+    }
+    for (const auto & d : pimpl->devices) {
+        if ((d.buf != nullptr || d.lent) && !d.direct) {
+            return true;
+        }
+    }
+    return false;
 }
 
 ggml_tensor * llama_moe_cache::get_experts(const ggml_tensor * w) const {
