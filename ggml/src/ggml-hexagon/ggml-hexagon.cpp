@@ -721,7 +721,7 @@ static void ggml_backend_hexagon_buffer_set_tensor(ggml_backend_buffer_t buffer,
         const size_t slice = (size_t) tensor->ne[1] * ggml_row_size(tensor->type, tensor->ne[0]);
         if (offset % slice == 0 && size % slice == 0) {
             htp_repack_tensor_tiled_range(tensor, data, offset, size);
-            ggml_hexagon_tensor_set_flags(tensor, HTP_TENSOR_TILED);
+            ggml_hexagon_tensor_set_flags(htp_weight_storage(tensor), HTP_TENSOR_TILED);
             return;
         }
     }
@@ -736,7 +736,7 @@ static void ggml_backend_hexagon_buffer_get_tensor(ggml_backend_buffer_t buffer,
                                                    size_t                size) {
     auto sbuf = (ggml_hexagon_shared_buffer *) buffer->context;
     auto sess = sbuf->sess;
-    const uint32_t flags = ggml_hexagon_tensor_get_flags(tensor);
+    const uint32_t flags = htp_tensor_storage_flags(tensor);
 
     HEX_VERBOSE("ggml-hex: %s get-tensor %s : data %p offset %zu size %zu usage %d flags 0x%x\n",
             sess->c_name(), tensor->name, data, offset, size, (int) buffer->usage, flags);
@@ -806,7 +806,7 @@ static void ggml_backend_hexagon_buffer_get_tensor_2d(ggml_backend_buffer_t buff
                                                       size_t                stride_data) {
     auto sbuf = (ggml_hexagon_shared_buffer *) buffer->context;
     auto sess = sbuf->sess;
-    const uint32_t flags = ggml_hexagon_tensor_get_flags(tensor);
+    const uint32_t flags = htp_tensor_storage_flags(tensor);
 
     HEX_VERBOSE("ggml-hex: %s get-tensor-2d %s : data %p offset %zu size %zu n_copies %zu stride_tensor %zu stride_data %zu usage %d\n",
                 sess->c_name(), tensor->name, data, offset, size, n_copies, stride_tensor, stride_data, (int) buffer->usage);
@@ -1013,7 +1013,7 @@ static size_t ggml_backend_hexagon_buffer_type_get_alignment(ggml_backend_buffer
 }
 
 static size_t ggml_backend_hexagon_buffer_type_get_alloc_size(ggml_backend_buffer_type_t buft, const struct ggml_tensor * t) {
-    if (opt_rt_repack != 0 && !ggml_backend_buft_is_host(buft) && ggml_op_is_empty(t->op) && htp_is_tiled_weight_tensor(t)) {
+    if (opt_rt_repack != 0 && !ggml_backend_buft_is_host(buft) && ggml_op_is_empty(t->op) && htp_is_tiled_weight_tensor(htp_weight_storage(t))) {
         int64_t ne0 = hex_round_up(t->ne[0], 32);
         int64_t ne1 = hex_round_up(t->ne[1], 32);
         int64_t ne2 = t->ne[2];
@@ -1506,7 +1506,7 @@ struct ggml_hexagon_opbatch {
     }
 
     static void init_tensor_shape(htp_tensor & h, const ggml_tensor * t) {
-        const uint32_t flags = ggml_hexagon_tensor_get_flags(t);
+        const uint32_t flags = htp_tensor_storage_flags(t);
 
         h.type  = t->type;
         h.ne[0] = t->ne[0];
@@ -2701,7 +2701,7 @@ static void ggml_hexagon_graph_repack(const ggml_cgraph * graph, ggml_hexagon_se
             continue;
         }
         if (n->op == GGML_OP_MUL_MAT || n->op == GGML_OP_MUL_MAT_ID) {
-            ggml_hexagon_tensor_repack(n->src[0], sess);
+            ggml_hexagon_tensor_repack(htp_weight_storage(n->src[0]), sess);
         }
     }
 }
