@@ -367,6 +367,7 @@ llama_context::llama_context(
     cparams.moe_cache_size      = params.moe_cache_size;
     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
     cparams.moe_cache_read_ahead  = params.moe_cache_read_ahead;
+    cparams.graph_per_width       = params.graph_per_width;
     cparams.moe_cache_lend        = params.moe_cache_lend;
 
     // resolved after flash attention, see resolve_fused_ops()
@@ -799,6 +800,46 @@ void llama_context::sched_new(const sched_params & params) {
     sched_params_cur = params;
 }
 
+uint32_t llama_context::sched_slot_for(uint32_t n_tokens) const {
+    // a wide prompt chunk stays on the reserved scheduler, so the others only ever hold a narrow graph
+    if (!sched_per_width || n_tokens >= n_sched_slots) {
+        return 0;
+    }
+    return n_outputs == 0 ? n_tokens : 0; // the one-token draft step keeps the reserved one
+}
+
+void llama_context::sched_select(uint32_t slot) {
+    if (slot == sched_slot_cur) {
+        return;
+    }
+    // every graph runs on the same backends, whose streams keep them in order: nothing to wait for
+    sched_slots[sched_slot_cur].active = gf_res_prev_active;
+    sched_slots[sched_slot_cur].sched  = std::move(sched);
+    sched              = std::move(sched_slots[slot].sched);
+    gf_res_prev_active = sched_slots[slot].active;
+    sched_slot_cur     = slot;
+    if (!sched) {
+        sched.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(),
+                sched_params_cur.max_nodes, sched_params_cur.parallel, sched_params_cur.op_offload));
+        ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
+        ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this);
+        sched_slots[slot].res = std::make_unique<llm_graph_result>(sched_params_cur.max_nodes);
+    }
+}
+
+void llama_context::sched_slots_stale() {
+    for (auto & slot : sched_slots) {
+        slot.active = nullptr;
+    }
+}
+
+void llama_context::sched_drop_slots() {
+    sched_select(0);
+    for (auto & slot : sched_slots) {
+        slot = {};
+    }
+}
+
 void llama_context::sched_reserve() {
     if (!sched_need_reserve) {
         return;
@@ -809,6 +850,12 @@ void llama_context::sched_reserve() {
     LLAMA_LOG_INFO("%s: reserving ...\n", __func__);
 
     synchronize();
+    if (sched) {
+        sched_drop_slots();
+    }
+    // the MoE cache keeps its banks and its copies with one scheduler
+    sched_per_width = cparams.graph_per_width && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && moe_cache == nullptr &&
+        !cparams.pipeline_parallel && !model.no_alloc();
 
     const int64_t t_start_us = ggml_time_us();
 
@@ -1129,6 +1176,7 @@ bool llama_context::memory_update(bool optimize) {
             res->reset();
         }
         gf_res_prev_active = nullptr;
+        sched_slots_stale();
 
         if (!mctx->apply()) {
             LLAMA_LOG_ERROR("%s: failed to apply memory update\n", __func__);
@@ -1918,12 +1966,14 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         moe_cache->begin_ubatch(ubatch.n_tokens);
     }
 
+    sched_select(sched_slot_for(ubatch.n_tokens));
+
     auto * res = get_gf_res_prev();
     auto * gf  = res->get_gf();
 
     // the new graph parameters
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
-    const auto gparams = graph_params(res, ubatch, mctx, gtype);
+    auto gparams = graph_params(res, ubatch, mctx, gtype);
 
     if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams)) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
@@ -1936,11 +1986,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         ggml_backend_sched_reset(sched.get());
         ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
 
-        //const auto t_start_us = ggml_time_us();
+        const auto t_start_us = ggml_time_us();
 
         gf = model.build_graph(gparams);
-
-        //LLAMA_LOG_INFO("graph build time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
 
         if (!gf) {
             LLAMA_LOG_ERROR("%s: failed to initialize graph\n", __func__);
@@ -1948,13 +1996,36 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             return nullptr;
         }
 
-        if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
+        bool allocated = ggml_backend_sched_alloc_graph(sched.get(), gf);
+
+        if (!allocated && sched_slot_cur != 0) {
+            // no room for one more graph: back to the reserved scheduler, whose buffers hold any width
+            LLAMA_LOG_WARN("%s: no memory for a graph of its own at %u tokens, one graph for every width from here\n", __func__, ubatch.n_tokens);
+            synchronize();
+            sched_per_width = false;
+            sched_drop_slots();
+
+            res     = get_gf_res_prev();
+            gparams = graph_params(res, ubatch, mctx, gtype);
+
+            gf_res_prev_active = nullptr;
+            res->reset();
+
+            ggml_backend_sched_reset(sched.get());
+            ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
+
+            gf        = model.build_graph(gparams);
+            allocated = gf && ggml_backend_sched_alloc_graph(sched.get(), gf);
+        }
+
+        if (!allocated) {
             LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
             ret = GGML_STATUS_ALLOC_FAILED;
             return nullptr;
         }
 
         gf_res_prev_active = res;
+        t_graph_us += ggml_time_us() - t_start_us;
     }
 
     // set the input data for the input tensors
@@ -3062,7 +3133,7 @@ llm_graph_result * llama_context::get_gf_res_reserve() const {
 }
 
 llm_graph_result * llama_context::get_gf_res_prev() {
-    return gf_res_prev[n_outputs > 0].get();
+    return sched_slot_cur != 0 ? sched_slots[sched_slot_cur].res.get() : gf_res_prev[n_outputs > 0].get();
 }
 
 // pack sampler outputs into as few sequences as possible before using sequences without samplers
@@ -3139,6 +3210,7 @@ ggml_cgraph * llama_context::graph_reserve(
         res->reset();
     }
     gf_res_prev_active = nullptr;
+    sched_slots_stale();
 
     // store the n_outputs as it is, and restore it afterwards
     // TODO: not sure if needed, might simplify in the future by removing this
@@ -4304,6 +4376,7 @@ llama_perf_context_data llama_context::perf_get_data() const {
     data.n_p_eval    = std::max(1, n_p_eval);
     data.n_eval      = std::max(1, n_eval);
     data.n_reused    = std::max(0, n_reused);
+    data.t_graph_ms  = 1e-3 * t_graph_us;
 
     data.n_reallocs_same = n_reallocs_same;
     data.n_reallocs_diff = n_reallocs_diff;
@@ -4316,6 +4389,7 @@ void llama_context::perf_reset() {
     t_eval_us   = n_eval = 0;
     t_p_eval_us = n_p_eval = 0;
     n_reused    = 0;
+    t_graph_us  = 0;
 
     // note: the reallocation counters are not reset - they track the lifetime totals for this context
 }
@@ -4501,6 +4575,7 @@ void llama_context::opt_epoch_iter(
 
             // the optimizer graph is allocated outside sched, so the next decode must rebuild
             gf_res_prev_active = nullptr;
+            sched_slots_stale();
             res->reset();
 
             auto * gf = model.build_graph(gparams);
@@ -4623,6 +4698,7 @@ llama_context_params llama_context_default_params() {
         /*.moe_cache_size              =*/ 0,
         /*.moe_cache_cpu_share         =*/ 0.0f,
         /*.moe_cache_read_ahead        =*/ 0,
+        /*.graph_per_width             =*/ false,
         /*.moe_cache_lend              =*/ false,
         /*.abort_callback              =*/ nullptr,
         /*.abort_callback_data         =*/ nullptr,

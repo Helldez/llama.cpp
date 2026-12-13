@@ -409,6 +409,7 @@ extern "C" {
         size_t moe_cache_size;      // device cache in bytes for the experts kept in host memory, split among the devices like the layers, 0 = disabled [EXPERIMENTAL]
         float  moe_cache_cpu_share; // share of the MoE cache misses computed on the CPU instead of uploaded, 0 = all uploaded [EXPERIMENTAL]
         int32_t moe_cache_read_ahead;  // experts per token of the next cached layer predicted from this layer's input and filled ahead where the host writes the cache in place, 0 = none [EXPERIMENTAL]
+        bool   graph_per_width;     // an MTP context keeps one graph and scheduler per catch-up width instead of rebuilding its one graph every round; not with the MoE cache or pipeline parallelism [EXPERIMENTAL]
         bool   moe_cache_lend;      // the MoE cache lives in the compute buffer past what small batches use, and large batches take it; where the host writes that memory in place [EXPERIMENTAL]
 
         // Abort callback
@@ -1744,6 +1745,7 @@ extern "C" {
         int32_t n_p_eval;   // number of prompt tokens
         int32_t n_eval;     // number of generated tokens
         int32_t n_reused;   // number of times a ggml compute graph had been reused
+        double  t_graph_ms; // host time spent building and allocating the graphs that were not reused
         int32_t n_reallocs_same; // number of graph reallocations during inference with an unchanged graph size
         int32_t n_reallocs_diff; // number of graph reallocations during inference with a changed graph size
     };

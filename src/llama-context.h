@@ -413,6 +413,25 @@ private:
 
     ggml_backend_sched_ptr sched;
 
+    // An MTP context alternates two small graphs every round: the catch-up without outputs and the draft step with them.
+    // The catch-up reads the accepted tokens only, so its width changes from round to round: one scheduler and one graph
+    // per width, and nothing is rebuilt. sched is always the one in use; a parked one waits in its slot.
+    static constexpr uint32_t n_sched_slots = 17; // slot 0: the reserved scheduler, slot n: the catch-up of n tokens
+    struct sched_slot {
+        ggml_backend_sched_ptr sched;
+        llm_graph_result_ptr   res;
+        llm_graph_result *     active = nullptr;
+    };
+    std::array<sched_slot, n_sched_slots> sched_slots;
+    uint32_t sched_slot_cur = 0;
+    bool     sched_per_width = false;
+
+    uint32_t sched_slot_for(uint32_t n_tokens) const; // 0: the reserved scheduler
+
+    void sched_select(uint32_t slot); // puts the scheduler of that slot in sched, created at its first use
+    void sched_drop_slots();          // back to the reserved scheduler alone
+    void sched_slots_stale();         // the graphs parked in the slots must not be reused
+
     sched_params sched_params_cur;
 
     bool sched_need_reserve = true;
@@ -527,4 +546,5 @@ private:
     mutable int32_t n_eval   = 0; // number of eval calls
 
     mutable int32_t n_reused = 0; // number of times the previous graph was reused
+    mutable int64_t t_graph_us = 0; // host time of the graphs that were not
 };
