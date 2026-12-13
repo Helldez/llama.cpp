@@ -59,8 +59,40 @@ static inline bool ggml_hexagon_tensor_is_fuseable(const struct ggml_tensor * t)
     return (ggml_hexagon_tensor_get_flags(t) & HTP_TENSOR_FUSEABLE) != 0;
 }
 
+// The tensor that owns the storage a weight is read from: t itself, or the weight that t views from its
+// first byte in whole 2-D slices (the slots of a cache bound to a layer). Such a view reads its owner's
+// layout, so what describes the layout is kept on the owner. Any other view stands for itself.
+static inline struct ggml_tensor * htp_weight_storage(struct ggml_tensor * t) {
+    struct ggml_tensor * owner = t->view_src;
+    if (owner == nullptr || t->view_offs != 0 || t->type != owner->type ||
+        t->ne[0] != owner->ne[0] || t->ne[1] != owner->ne[1] || t->ne[2] > owner->ne[2] ||
+        t->ne[3] != 1 || owner->ne[3] != 1 || t->nb[1] != owner->nb[1] || t->nb[2] != owner->nb[2]) {
+        return t;
+    }
+    // only a weight is laid out by this backend; without a buffer the op is being asked about, not run
+    if (owner->buffer && ggml_backend_buffer_get_usage(owner->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+        return t;
+    }
+    return owner;
+}
+
+static inline const struct ggml_tensor * htp_weight_storage(const struct ggml_tensor * t) {
+    return htp_weight_storage(const_cast<struct ggml_tensor *>(t));
+}
+
+// Whether t is a view that does not read its owner's layout as it is
+static inline bool htp_is_partial_view(const struct ggml_tensor * t) {
+    return ggml_is_view(t) && htp_weight_storage(t) == t;
+}
+
+// The flags of t with the ones that describe its storage
+static inline uint32_t htp_tensor_storage_flags(const struct ggml_tensor * t) {
+    return ggml_hexagon_tensor_get_flags(t) |
+           (ggml_hexagon_tensor_get_flags(htp_weight_storage(t)) & (HTP_TENSOR_WEIGHT | HTP_TENSOR_TILED));
+}
+
 static inline bool ggml_hexagon_tensor_is_tiled(const struct ggml_tensor * t) {
-    return (ggml_hexagon_tensor_get_flags(t) & HTP_TENSOR_TILED) != 0;
+    return (htp_tensor_storage_flags(t) & HTP_TENSOR_TILED) != 0;
 }
 
 static inline const struct ggml_tensor * htp_tensor_root(const struct ggml_tensor * t) {
@@ -129,7 +161,7 @@ static inline bool ggml_hexagon_tensor_can_tile(const struct ggml_tensor * t) {
             return false;
         }
     }
-    return htp_is_tiled_weight_tensor(t);
+    return htp_is_tiled_weight_tensor(htp_weight_storage(t));
 }
 
 static inline bool ggml_hexagon_tensor_will_tile(const struct ggml_tensor * t) {

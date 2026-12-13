@@ -1304,7 +1304,7 @@ static bool htp_matmul_check_types(
             case GGML_TYPE_Q6_K:
             case GGML_TYPE_Q3_K:
             case GGML_TYPE_Q2_K:
-                if (!ggml_is_contiguous(src0) || ggml_is_permuted(src0) || ggml_is_view(src0)) {
+                if (!ggml_is_contiguous(src0) || ggml_is_permuted(src0) || htp_is_partial_view(src0)) {
                     return false;
                 }
                 if (src0->ne[0] % ggml_blck_size(src0->type) != 0) {
@@ -1313,7 +1313,7 @@ static bool htp_matmul_check_types(
                 return true;
 
             case GGML_TYPE_F8_E4M3:
-                if (!ggml_is_contiguous(src0) || ggml_is_permuted(src0) || ggml_is_view(src0)) {
+                if (!ggml_is_contiguous(src0) || ggml_is_permuted(src0) || htp_is_partial_view(src0)) {
                     return false;
                 }
                 return src0->ne[0] >= 32 && (src0->ne[0] % 32 == 0) && src0->ne[3] == 1;
@@ -1357,13 +1357,13 @@ static bool htp_matmul_check_types(
         case GGML_TYPE_Q6_K:
         case GGML_TYPE_Q3_K:
         case GGML_TYPE_Q2_K:
-            if (!ggml_is_contiguous(src0) || ggml_is_permuted(src0) || ggml_is_view(src0)) {
+            if (!ggml_is_contiguous(src0) || ggml_is_permuted(src0) || htp_is_partial_view(src0)) {
                 return false;
             }
             return src0->ne[0] % ggml_blck_size(src0->type) == 0;
 
         case GGML_TYPE_F8_E4M3:
-            if (!ggml_is_contiguous(src0) || ggml_is_permuted(src0) || ggml_is_view(src0)) {
+            if (!ggml_is_contiguous(src0) || ggml_is_permuted(src0) || htp_is_partial_view(src0)) {
                 return false;
             }
             return src0->ne[0] >= 32 && (src0->ne[0] % 32 == 0) && src0->ne[3] == 1;

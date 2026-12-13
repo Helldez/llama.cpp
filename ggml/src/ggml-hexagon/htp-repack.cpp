@@ -1586,9 +1586,7 @@ static inline void unpack_nvfp4_wb_row(uint8_t * qs, const uint8_t * tile_src, i
 }
 
 static void repack_nvfp4_tiled(ggml_tensor * t, const void * data, size_t offset, size_t size) {
-    GGML_ASSERT(offset == 0);
     GGML_ASSERT(t->ne[0] % QK_NVFP4 == 0);
-    GGML_UNUSED(size);
 
     const block_nvfp4 * src = (const block_nvfp4 *) data;
     const int64_t blocks_per_row = t->ne[0] / QK_NVFP4;
@@ -1597,8 +1595,12 @@ static void repack_nvfp4_tiled(ggml_tensor * t, const void * data, size_t offset
     const size_t  matrix_size    = (size_t) n_col_tiles * n_k_tiles * HTP_TENSOR_TILE_SIZE_NVFP4;
     const size_t  ct_bytes       = (size_t) n_k_tiles * HTP_TENSOR_TILE_SIZE_NVFP4;
 
-    for (int64_t slice = 0; slice < t->ne[2] * t->ne[3]; ++slice) {
-        const block_nvfp4 * src_slice = src + slice * t->ne[1] * blocks_per_row;
+    const size_t  slice_size     = (size_t) t->ne[1] * blocks_per_row * sizeof(block_nvfp4);
+    const int64_t start_slice    = offset / slice_size;
+    const int64_t end_slice      = (std::min)((int64_t) ((offset + size + slice_size - 1) / slice_size), t->ne[2] * t->ne[3]);
+
+    for (int64_t slice = start_slice; slice < end_slice; ++slice) {
+        const block_nvfp4 * src_slice = src + (slice - start_slice) * t->ne[1] * blocks_per_row;
         uint8_t * dst_slice = (uint8_t *) t->data + slice * matrix_size;
 
         repack_parallel_for_ct(matrix_size, (int) n_col_tiles, [&](int ct0, int ct1) {
@@ -1730,10 +1732,10 @@ void htp_repack_tensor_tiled_range(ggml_tensor * tensor, const void * data, size
             repack_q4_1_tiled(tensor, data, offset, size);
             break;
         case GGML_TYPE_Q5_0:
-            repack_q5_0_tiled(tensor, data, 0, size);
+            repack_q5_0_tiled(tensor, data, offset, size);
             break;
         case GGML_TYPE_Q5_1:
-            repack_q5_1_tiled(tensor, data, 0, size);
+            repack_q5_1_tiled(tensor, data, offset, size);
             break;
         case GGML_TYPE_Q8_0:
             repack_q8_0_tiled(tensor, data, offset, size);
@@ -1742,16 +1744,16 @@ void htp_repack_tensor_tiled_range(ggml_tensor * tensor, const void * data, size
             repack_mxfp4_tiled(tensor, data, offset, size);
             break;
         case GGML_TYPE_NVFP4:
-            repack_nvfp4_tiled(tensor, data, 0, size);
+            repack_nvfp4_tiled(tensor, data, offset, size);
             break;
         case GGML_TYPE_F8_E4M3:
-            repack_f8_e4m3_to_tiled(tensor, data, 0, size);
+            repack_f8_e4m3_to_tiled(tensor, data, offset, size);
             break;
         case GGML_TYPE_IQ2_XXS:
-            repack_iq2_xxs_tiled(tensor, data, 0, size);
+            repack_iq2_xxs_tiled(tensor, data, offset, size);
             break;
         case GGML_TYPE_IQ4_XS:
-            repack_iq4_xs_tiled(tensor, data, 0, size);
+            repack_iq4_xs_tiled(tensor, data, offset, size);
             break;
         case GGML_TYPE_Q2_0:
             repack_q2_0_tiled(tensor, data, offset, size);
