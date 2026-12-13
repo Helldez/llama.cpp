@@ -1475,6 +1475,8 @@ struct llama_moe_cache::impl {
     bool lend  = false;
     bool dirty = false; // a large batch wrote over the banks: the padding slot is zeroed before the next small batch
 
+    bool warned_unsupported = false; // the device refused the matmul over the cached experts, see lookup
+
     float    cpu_share = 0.0f;
     uint32_t cpu_share_q = 0; // cpu_share in 1/65536, integer so that a simulator can reproduce the rounding
     int32_t  n_zero    = 0; // zero slots per group
@@ -2910,6 +2912,12 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
         ggml_tensor * x_s = g.get_input_scale(w)  ? pimpl->get_scales(w, LLAMA_MOE_CACHE_SCALE_INPUT)  : nullptr;
         ggml_tensor * b   = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, experts->ne[0], w == layer.down_exps ? selected_experts->ne[0] : 1, selected_experts->ne[1]);
         if (!ggml_backend_supports_op(pimpl->backend(il), ggml_mul_mat_id_ext(ctx0, experts, b, selected_experts, w_s, x_s))) {
+            // the cache stays allocated and unread: say it once, the graph is built for every batch shape
+            if (!pimpl->warned_unsupported) {
+                pimpl->warned_unsupported = true;
+                LLAMA_LOG_WARN("%s: %s does not compute %s from the MoE cache, its experts are computed from host memory\n",
+                    __func__, ggml_backend_name(pimpl->backend(il)), w->name);
+            }
             return {};
         }
     }
