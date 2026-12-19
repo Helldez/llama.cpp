@@ -1697,14 +1697,29 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                     (dc.experts == non_host_experts_overrides && !supports_moe_cache(dc.devs[0]));
                 bool test_executed = false;
                 bool test_ok = true;
+                // experts outside host memory have no path but the MoE cache: a device that runs a matmul over a view of a
+                // bank (supports_moe_cache) can still refuse one of this model's expert matrices, a width it does not run,
+                // and the context then refuses the config, which is skipped as on a device that runs no lookup
+                const auto open_dev = [&]() -> bool {
+                    if (dc.experts != non_host_experts_overrides) {
+                        model_and_ctx_dev = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, stdev, dc.devs, dc.split_mode, encode, overrides, dc.moe_cache_size, dc.moe_cache_cpu_share);
+                        return true;
+                    }
+                    try {
+                        model_and_ctx_dev = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, stdev, dc.devs, dc.split_mode, encode, overrides, dc.moe_cache_size, dc.moe_cache_cpu_share);
+                        return true;
+                    } catch (const std::runtime_error & err) {
+                        LOG_INF("%s: %s: %s, skipping\n", __func__, dc.label.c_str(), err.what());
+                        return false;
+                    }
+                };
                 if (!skip) {
                     if (logits_cpu.empty()) {
                         model_and_ctx_cpu = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, stdev, {}, LLAMA_SPLIT_MODE_LAYER, encode);
                         logits_cpu = get_logits(model_and_ctx_cpu.first.get(), model_and_ctx_cpu.second.get(), tokens, encode);
                     }
-                    if (dc.split_mode != LLAMA_SPLIT_MODE_TENSOR || llama_arch_supports_sm_tensor(arch)) {
+                    if ((dc.split_mode != LLAMA_SPLIT_MODE_TENSOR || llama_arch_supports_sm_tensor(arch)) && open_dev()) {
                         test_executed = true;
-                        model_and_ctx_dev = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, stdev, dc.devs, dc.split_mode, encode, overrides, dc.moe_cache_size, dc.moe_cache_cpu_share);
                         logits_dev = get_logits(model_and_ctx_dev.first.get(), model_and_ctx_dev.second.get(), tokens, encode);
                         const double nmse_val = nmse(logits_cpu, logits_dev);
                         snprintf(nmse_str, sizeof(nmse_str), "(%.2e)", nmse_val);
