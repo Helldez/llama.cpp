@@ -15,6 +15,7 @@
 #include "llama.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cinttypes>
 #include <cmath>
 #include <cstring>
@@ -402,6 +403,8 @@ llama_context::llama_context(
 
     cparams.moe_cache_size      = params.moe_cache_size;
     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
+    cparams.moe_cache_read_ahead  = params.moe_cache_read_ahead;
+    cparams.moe_cache_lend        = params.moe_cache_lend;
 
     // resolved after flash attention, see resolve_fused_ops()
     {
@@ -644,7 +647,10 @@ llama_context::llama_context(
         }
 
         if (cparams.moe_cache_size > 0) {
-            moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share);
+            llama_moe_cache_options opts;
+            opts.read_ahead  = cparams.moe_cache_read_ahead;
+            opts.lend        = cparams.moe_cache_lend;
+            moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share, opts);
         } else if (llama_moe_cache::required(model)) {
             throw std::runtime_error("the experts that are not in host memory need a MoE cache (moe_cache_size > 0)");
         }
@@ -677,6 +683,13 @@ llama_context::llama_context(
 llama_context::~llama_context() {
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
+
+    if (copy_experts.n_weights > 0) {
+        const auto & st = copy_experts;
+        LLAMA_LOG_INFO("%s: large batches: %zu expert weights copied, ids read %zu times (%.1f ms with the device sync), "
+            "%zu uploads (%.2f MiB), %zu copies from the MoE cache, %.1f ms on the host\n", __func__, st.n_weights,
+            st.n_ids_reads, st.t_ids, st.n_uploads, st.upload_bytes/1024.0/1024.0, st.n_cache_copies, st.t_host);
+    }
 
     // the MoE cache reads its counters from the devices
     moe_cache.reset();
@@ -914,8 +927,9 @@ std::vector<std::pair<ggml_backend_t, size_t>> llama_context::moe_cache_borrow_r
 
 // what sched_shared_parent needs of each of the two contexts
 bool llama_context::sched_shareable() const {
-    // also without allocations, where the MoE cache only tells what it would keep in the compute buffers
-    if (moe_cache && moe_cache->borrow_size(nullptr) > 0) {
+    // also without allocations, where the MoE cache only tells what it would keep in the compute buffers; a lending cache
+    // keeps its banks there too
+    if (moe_cache && (moe_cache->borrow_size(nullptr) > 0 || moe_cache->lends())) {
         return false;
     }
 
@@ -970,6 +984,15 @@ llama_context * llama_context::sched_shared_parent() const {
     return parent;
 }
 
+// the compute buffer a lending MoE cache's banks point into may have been freed: they are parked until the next
+// reservation binds them again
+void llama_context::moe_cache_unbind_lent() {
+    if (moe_cache && moe_cache->lends()) {
+        moe_cache->park();
+        sched_need_reserve = true;
+    }
+}
+
 void llama_context::sched_sync_family() {
     llama_context * root = sched_child ? ctx_parent : this;
     if (root != this) {
@@ -1017,6 +1040,13 @@ void llama_context::sched_reserve() {
     // with the MoE cache only the first reserve creates the scheduler (no pipeline parallelism), the later ones reuse it
     const bool sched_created = !sched;
 
+    // the banks of a lending cache point into the compute buffer, which a new scheduler replaces and a reused one can
+    // reallocate: parked until the reservation below binds them again
+    const bool lend = moe_cache && moe_cache->lends();
+    if (lend) {
+        moe_cache->park();
+    }
+
     sched_new({
         /*.max_nodes  =*/ max_nodes,
         /*.parallel   =*/ cparams.pipeline_parallel,
@@ -1043,7 +1073,8 @@ void llama_context::sched_reserve() {
     // only the main decoder uses the borrowed layers
     // without allocations nothing is borrowed, the cache only tells what it would borrow (see llama_get_moe_cache_borrow_size)
     std::vector<std::pair<ggml_backend_t, size_t>> borrow_need;
-    if (sched_created && !sched_child && moe_cache && memory && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && !cparams.training) {
+    // a lending cache does not borrow as well: both place banks past what the small ubatches use
+    if (sched_created && !sched_child && !lend && moe_cache && memory && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && !cparams.training) {
         borrow_need = moe_cache_borrow_reserve(mctx.get());
     }
 
@@ -1115,6 +1146,34 @@ void llama_context::sched_reserve() {
         n_input_tensors_tg = this->n_input_tensors;
     }
 
+    // a lending cache: what the largest batch that reads and fills the cache uses of each compute buffer, and the banks
+    // past it; the buffer is reserved at least that large, so prefill and generation share one reservation
+    std::vector<size_t> lend_offset(backend_ptrs.size(), 0);
+    if (lend && !model.no_alloc()) {
+        // a scheduler kept from an earlier reservation still asks for the lent bytes: measure the graphs alone
+        for (ggml_backend_t b : backend_ptrs) {
+            ggml_backend_sched_set_min_buffer_size(sched.get(), b, 0);
+        }
+        const uint32_t n_small = std::min<uint32_t>((uint32_t) llama_moe_cache::max_small_batch(), n_tokens);
+        std::vector<size_t> small(backend_ptrs.size(), 0);
+        std::vector<size_t> tg(backend_ptrs.size(), 0);
+        graph_reserve(n_small, n_seqs, std::min(n_small, cparams.n_outputs_max), mctx.get(), true, small.data());
+        graph_reserve(n_seqs, n_seqs, n_seqs, mctx.get(), true, tg.data());
+        for (size_t i = 0; i < backend_ptrs.size(); ++i) {
+            const size_t bank = moe_cache->bank_bytes(backend_ptrs[i]);
+            if (bank == 0) {
+                continue;
+            }
+            const size_t align = ggml_backend_buft_get_alignment(backend_buft[i]);
+            const size_t used  = std::max(small[i], tg[i]);
+            // a margin over the reserved graphs: the ones served may differ in their outputs
+            lend_offset[i] = GGML_PAD(used + used/8 + (32u << 20), align);
+            ggml_backend_sched_set_min_buffer_size(sched.get(), backend_ptrs[i], lend_offset[i] + bank);
+            LLAMA_LOG_INFO("%s: %10s small batches use %.2f MiB, the MoE cache is lent %.2f MiB past %.2f MiB\n", __func__,
+                    ggml_backend_buft_name(backend_buft[i]), used/1024.0/1024.0, bank/1024.0/1024.0, lend_offset[i]/1024.0/1024.0);
+        }
+    }
+
     // reserve again with pp graph to avoid ggml-alloc reallocations during inference
     {
         // TODO: the worst case graph is not always reached for `n_seqs > 1`
@@ -1134,6 +1193,14 @@ void llama_context::sched_reserve() {
 
         if (!gf) {
             throw std::runtime_error("failed to allocate compute pp buffers");
+        }
+    }
+
+    if (lend && !model.no_alloc()) {
+        for (size_t i = 0; i < backend_ptrs.size(); ++i) {
+            if (moe_cache->bank_bytes(backend_ptrs[i]) > 0) {
+                moe_cache->bind(backend_ptrs[i], ggml_backend_sched_get_buffer(sched.get(), backend_ptrs[i]), lend_offset[i]);
+            }
         }
     }
 
@@ -1245,6 +1312,18 @@ uint32_t llama_context::n_threads() const {
 
 uint32_t llama_context::n_threads_batch() const {
     return cparams.n_threads_batch;
+}
+
+bool llama_context::set_moe_cache_fill(llama_moe_cache_fill_fn fn, void * user_data, size_t dst_align) {
+    return moe_cache != nullptr && moe_cache->set_fill(fn, user_data, dst_align);
+}
+
+bool llama_context::moe_cache_fill_staged() const {
+    return moe_cache != nullptr && moe_cache->fills_staged();
+}
+
+size_t llama_context::moe_cache_warm(const uint32_t * keys, size_t n) {
+    return moe_cache != nullptr ? moe_cache->warm(keys, n) : 0;
 }
 
 llama_memory_t llama_context::get_memory() const {
@@ -2103,6 +2182,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         return nullptr;
     }
 
+    // a lending cache gives its memory to a large batch and takes it back after
+    if (moe_cache) {
+        moe_cache->begin_ubatch(ubatch.n_tokens);
+    }
+
     auto * res = get_gf_res_prev();
     auto * gf  = res->get_gf();
 
@@ -2144,6 +2228,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             // a failed allocation can free the compute buffer, and a new one at the same address does not hold the MoE cache banks
             if (moe_cache) {
                 moe_cache->borrow_invalidate();
+                moe_cache_unbind_lent();
             }
             ret = GGML_STATUS_ALLOC_FAILED;
             return nullptr;
@@ -3390,6 +3475,7 @@ ggml_cgraph * llama_context::graph_reserve(
         // a failed reserve can free the compute buffer, and a new one at the same address does not hold the MoE cache banks
         if (moe_cache) {
             moe_cache->borrow_invalidate();
+            moe_cache_unbind_lent();
         }
         return nullptr;
     }
@@ -3512,6 +3598,8 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
     if (ggml_nelements(ids) == 0) {
         return true;
     }
+    const auto t_start = std::chrono::steady_clock::now();
+    st.n_weights++;
 
     const int64_t n_expert    = src->ne[2];
     const size_t  expert_size = src->nb[2];
@@ -3520,6 +3608,8 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         st.ids_data.resize(ggml_nbytes(ids)/sizeof(int32_t));
         ggml_backend_tensor_get_async(backend, ids, st.ids_data.data(), 0, ggml_nbytes(ids));
         ggml_backend_synchronize(backend);
+        st.n_ids_reads++;
+        st.t_ids += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count();
 
         st.used.assign(n_expert, false);
         for (int64_t i1 = 0; i1 < ids->ne[1]; i1++) {
@@ -3532,6 +3622,11 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
 
         st.ids = ids;
     }
+
+    // where dst is device memory the host writes, the experts not in the MoE cache are filled into it on the cache's
+    // fill lanes, all at once below, instead of being uploaded one range at a time from the host weights
+    const bool fill = lctx->moe_cache && lctx->moe_cache->can_fill_experts(backend, src, dst);
+    st.fill.clear();
 
     // group consecutive experts and copy them together
     for (int64_t first = 0; first < n_expert; ) {
@@ -3552,8 +3647,19 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
                 e++;
                 continue;
             }
-            if (next < e && !lctx->moe_cache->upload_experts(src, dst, next*expert_size, (e - next)*expert_size)) {
-                ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + next*expert_size, next*expert_size, (e - next)*expert_size);
+            st.n_cache_copies++;
+            if (next < e) {
+                if (fill) {
+                    for (int64_t i = next; i < e; ++i) {
+                        st.fill.push_back((int32_t) i);
+                    }
+                } else {
+                    if (!lctx->moe_cache->upload_experts(src, dst, next*expert_size, (e - next)*expert_size)) {
+                        ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + next*expert_size, next*expert_size, (e - next)*expert_size);
+                    }
+                    st.n_uploads++;
+                    st.upload_bytes += (e - next)*expert_size;
+                }
             }
             e   += n;
             next = e;
@@ -3563,8 +3669,20 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         const size_t offset  = next*expert_size;
         const size_t padding = last < n_expert - 1 ? std::min<size_t>(expert_size, 512) : 0;
         const size_t size    = (last + 1 - next)*expert_size + padding;
-        if (size > 0 && !(lctx->moe_cache && lctx->moe_cache->upload_experts(src, dst, offset, size))) {
-            ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + offset, offset, size);
+        if (fill) {
+            for (int64_t i = next; i <= last; ++i) {
+                st.fill.push_back((int32_t) i);
+            }
+            // the padding is the start of the next expert, unused: filled as zero bytes are, from the host weights
+            if (padding > 0) {
+                st.fill_pad.push_back((last + 1)*expert_size);
+            }
+        } else if (size > 0) {
+            if (!(lctx->moe_cache && lctx->moe_cache->upload_experts(src, dst, offset, size))) {
+                ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + offset, offset, size);
+            }
+            st.n_uploads++;
+            st.upload_bytes += size;
         }
 
         first = last + 1;
@@ -3574,6 +3692,19 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         lctx->moe_cache->flush_uploads(backend);
     }
 
+    if (fill) {
+        if (st.fill.empty() && !st.fill_pad.empty()) {
+            ggml_backend_synchronize(backend); // fill_experts synchronizes; with nothing to fill the padding still waits
+        }
+        lctx->moe_cache->fill_experts(backend, src, dst, st.fill);
+        uint8_t * dst_host = (uint8_t *) lctx->moe_cache->host_ptr(dst);
+        for (size_t off : st.fill_pad) {
+            memcpy(dst_host + off, (const uint8_t *) src->data + off, std::min<size_t>(expert_size, 512));
+        }
+        st.fill_pad.clear();
+    }
+
+    st.t_host += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count();
     return true;
 }
 
@@ -4852,6 +4983,8 @@ llama_context_params llama_context_default_params() {
         /*.type_v                      =*/ GGML_TYPE_F16,
         /*.moe_cache_size              =*/ 0,
         /*.moe_cache_cpu_share         =*/ 0.0f,
+        /*.moe_cache_read_ahead        =*/ 0,
+        /*.moe_cache_lend              =*/ false,
         /*.abort_callback              =*/ nullptr,
         /*.abort_callback_data         =*/ nullptr,
         /*.embeddings                  =*/ false,
@@ -5183,6 +5316,18 @@ void llama_set_embeddings_layer_inp(llama_context * ctx, uint32_t lid, bool valu
 
 void llama_set_nextn_layer_offset(llama_context * ctx, int32_t offset) {
     ctx->set_nextn_layer_offset(offset);
+}
+
+bool llama_set_moe_cache_fill(llama_context * ctx, llama_moe_cache_fill_fn fn, void * user_data, size_t dst_align) {
+    return ctx->set_moe_cache_fill(fn, user_data, dst_align);
+}
+
+bool llama_moe_cache_fill_staged(const llama_context * ctx) {
+    return ctx->moe_cache_fill_staged();
+}
+
+size_t llama_moe_cache_warm(llama_context * ctx, const uint32_t * keys, size_t n) {
+    return ctx->moe_cache_warm(keys, n);
 }
 
 llama_memory_t llama_get_memory(const struct llama_context * ctx) {

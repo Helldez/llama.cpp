@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ggml-backend.h"
+#include "llama.h"
 
 #include <map>
 #include <memory>
@@ -38,6 +39,12 @@ struct llama_moe_cache_lookup {
 
 // builds the experts selected by mm_ids up to the down projection, from the MoE cache if cached: [n_embd, n_expert_used, n_tokens]
 // cur is the expert input and ids are the selected experts, for the biases and scales (see llm_graph_context::build_moe_ffn)
+// how the cache serves its misses, see llama_context_params
+struct llama_moe_cache_options {
+    int32_t read_ahead  = 0;     // experts per token of the next layer predicted and filled while this layer computes
+    bool    lend        = false; // the banks live in the compute buffer past the bytes small batches use, see llama_moe_cache::bind
+};
+
 using llama_moe_cache_build_experts_t = ggml_tensor * (*)(ggml_tensor * cur, ggml_tensor * ids, ggml_tensor * mm_ids, bool cached, void * user_data);
 
 enum llama_moe_cache_scale {
@@ -55,7 +62,18 @@ public:
     // backends are all the backends of the context, each GPU gets its own cache of the given size for the layers assigned to it
     // cpu_share is the share of the misses computed on the CPU instead of uploaded
     // when the mmap'd experts do not fit in the RAM, the uploaded experts are read from the model files with direct I/O instead of through mmap
-    llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share);
+    llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share,
+            const llama_moe_cache_options & opts = {});
+
+    // lending (EXPERIMENTAL): the compute buffer of a device is reserved at least bank_bytes past what small batches use,
+    // the banks are bound there, and a large batch takes that memory: the cache is emptied before it (begin_ubatch) and
+    // refills from the misses of the small batches after, so prefill and generation share one reservation
+    bool lends() const;
+    static int64_t max_small_batch();               // the largest batch that reads and fills the cache
+    size_t bank_bytes(ggml_backend_t backend) const; // the bytes the banks of backend take
+    void park();                                     // unbind from the compute buffer before the scheduler is replaced
+    bool bind(ggml_backend_t backend, ggml_backend_buffer_t buf, size_t offset); // false: no room, the banks got their own buffer
+    void begin_ubatch(int64_t n_tokens);             // before each ubatch
     ~llama_moe_cache();
 
     // true if some experts are in a CPU buffer that is not host memory: they can only be read from the cache
@@ -76,7 +94,7 @@ public:
 
     // 1. the lookup of the selected experts in the cache, built after the expert input and before the expert matmuls
     //    returns no slots if the layer does not read its experts from the cache for this ubatch
-    llama_moe_cache_lookup build_lookup(const llm_graph_context & g, const llama_moe_cache_layer & layer, ggml_tensor * selected_experts) const;
+    llama_moe_cache_lookup build_lookup(const llm_graph_context & g, const llama_moe_cache_layer & layer, ggml_tensor * selected_experts, ggml_tensor * cur = nullptr) const;
 
     // 2. the experts of a layer with slots, from the cache and from the host experts: [n_embd, n_expert_used, n_tokens]
     // calls build synchronously; does not retain user_data
@@ -99,6 +117,24 @@ public:
 
     // issue the queued uploads, so that the reads of all of them are pipelined with their uploads
     void flush_uploads(ggml_backend_t backend);
+    // for large batches, where the copy dst of w is device memory the host writes in place: the experts of w that are
+    // not in the cache are filled straight into dst like the cache's misses (the fill function, on its lanes), instead
+    // of being uploaded from w->data; false if this does not apply, and then nothing was written
+    bool can_fill_experts(ggml_backend_t backend, const ggml_tensor * w, const ggml_tensor * dst) const;
+
+    void fill_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, const std::vector<int32_t> & experts);
+    // the host address of t's data where the host writes it in place (a host buffer, or a buffer of a cache device whose
+    // backend exports "ggml_backend_buffer_get_host_base"), nullptr if it has none
+    void * host_ptr(const ggml_tensor * t) const;
+
+    // fill the misses with fn instead of uploading them from w->data: in place where the host addresses the cache
+    // memory, else into host staging that is uploaded (staged), its start aligned to dst_align; false if there is no cache
+    bool set_fill(llama_moe_cache_fill_fn fn, void * user_data, size_t dst_align);
+    // a fill function is set and at least one cache device is filled through staging, not in place
+    bool fills_staged() const;
+
+    // fill free slots with these experts ((layer << 16) | expert), in the order given; returns the experts filled
+    size_t warm(const uint32_t * keys, size_t n);
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 
