@@ -987,17 +987,39 @@ static rpc_tensor serialize_tensor(const ggml_tensor * tensor, const rpc_dispatc
     return result;
 }
 
-// serializes the op and its direct srcs only; view_srcs, if given, receives the view_src of the op and of each src
+// A question about an op (its alloc size, whether the device supports it) is answered from shapes and
+// layout, not memory. A tensor whose memory is not inside its buffer (an MoE cache bank parked while its
+// graphs are reserved) is then sent without its memory: the server's bounds check would refuse it.
+static void rpc_tensor_shape_only(rpc_tensor & t) {
+    const ggml_tensor * tensor = reinterpret_cast<const ggml_tensor *>(t.id);
+    if (t.buffer == 0 || tensor == nullptr || tensor->buffer == nullptr || tensor->data == nullptr) {
+        return;
+    }
+    const char * base = (const char *) ggml_backend_buffer_get_base(tensor->buffer);
+    const char * data = (const char *) tensor->data;
+    const size_t size = ggml_backend_buffer_get_size(tensor->buffer);
+    if (data < base || data + ggml_nbytes(tensor) > base + size) {
+        t.buffer = 0;
+        t.data   = 0;
+    }
+}
+
+// serializes the op and its direct srcs only, for a question about the op (see rpc_tensor_shape_only);
+// view_srcs, if given, receives the view_src of the op and of each src
 static void serialize_op(const ggml_tensor * op, rpc_tensor & tensor, rpc_tensor (&srcs)[GGML_MAX_SRC],
                          rpc_tensor * view_srcs = nullptr, const rpc_dispatcher * dispatcher = nullptr) {
     tensor = serialize_tensor(op, dispatcher);
+    rpc_tensor_shape_only(tensor);
     for (int i = 0; i < GGML_MAX_SRC; i++) {
         srcs[i] = serialize_tensor(op->src[i], dispatcher);
+        rpc_tensor_shape_only(srcs[i]);
     }
     if (view_srcs != nullptr) {
         view_srcs[0] = serialize_tensor(op->view_src, dispatcher);
+        rpc_tensor_shape_only(view_srcs[0]);
         for (int i = 0; i < GGML_MAX_SRC; i++) {
             view_srcs[1 + i] = serialize_tensor(op->src[i] ? op->src[i]->view_src : nullptr, dispatcher);
+            rpc_tensor_shape_only(view_srcs[1 + i]);
         }
     }
 }
@@ -1337,12 +1359,19 @@ static void add_tensor(ggml_tensor * tensor, const ggml_cgraph * cgraph, const r
 }
 
 // | rpc_msg_graph_compute_req | nodes (n_nodes * uint64_t) | n_tensors (uint32_t) | tensors (n_tensors * rpc_tensor) |
-static rpc_writer serialize_graph(uint32_t device, const ggml_cgraph * cgraph, const rpc_dispatcher * dispatcher) {
+// shape_only: a question about the graph (SUPPORTS_OP_BATCH), not a computation, see rpc_tensor_shape_only
+static rpc_writer serialize_graph(uint32_t device, const ggml_cgraph * cgraph, const rpc_dispatcher * dispatcher,
+                                  bool shape_only = false) {
     const uint32_t n_nodes = cgraph->n_nodes;
     std::vector<rpc_tensor> tensors;
     std::unordered_set<ggml_tensor*> visited;
     for (uint32_t i = 0; i < n_nodes; i++) {
         add_tensor(cgraph->nodes[i], cgraph, dispatcher, tensors, visited);
+    }
+    if (shape_only) {
+        for (rpc_tensor & t : tensors) {
+            rpc_tensor_shape_only(t);
+        }
     }
     const uint32_t n_tensors = tensors.size();
     rpc_writer writer(sizeof(rpc_msg_graph_compute_req) + n_nodes*sizeof(uint64_t) + sizeof(n_tensors) + n_tensors*sizeof(rpc_tensor));
@@ -3034,7 +3063,7 @@ static void ggml_backend_rpc_device_supports_op_prefetch(ggml_backend_dev_t dev,
         return;
     }
 
-    rpc_writer writer = serialize_graph(ctx->device, graph, dispatcher.get());
+    rpc_writer writer = serialize_graph(ctx->device, graph, dispatcher.get(), /*shape_only =*/ true);
     std::vector<uint8_t> response(graph->n_nodes);
     dispatcher->send(RPC_CMD_SUPPORTS_OP_BATCH, writer.data(), writer.size(), nullptr, 0, response.data(), response.size());
 
